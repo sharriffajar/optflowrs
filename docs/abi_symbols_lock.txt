@@ -1,0 +1,2 @@
+# No local system library installed for prefix internal.
+# Add locked ABI symbols here once upstream reference is audited.

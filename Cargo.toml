@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/optflowrs",
+    "crates/optflowrs-core",
+    "crates/optflowrs-capi",
+    "crates/optflowrs-diff-test",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+rust-version = "1.78"
+repository = "https://github.com/sharriffajar/optflowrs"
+homepage = "https://nvm.web.id/optflowrs/"
+keywords = ["optical-flow", "minterpolate", "frame-interpolation", "mci", "wgpu"]
+categories = ["multimedia::video"]
+
+[workspace.dependencies]
+optflowrs-core = { path = "crates/optflowrs-core", version = "0.1.0" }
