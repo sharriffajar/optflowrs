@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-and-abi:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy
+
+      - name: Run workspace unit & hardening tests
+        run: cargo test --workspace
+
+      - name: Clippy check
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build release liboptflowrs.so.0
+        run: |
+          cargo build --release -p optflowrs-capi
+          ln -sf liboptflowrs.so target/release/liboptflowrs.so.0
+
+      - name: Verify SONAME, locked symbols, and clean DT_NEEDED
+        run: |
+          readelf -d target/release/liboptflowrs.so | grep -E 'SONAME|NEEDED'
+          diff -u <(grep '^optflowrs_' docs/abi_symbols_lock.txt | sort) <(nm -D --defined-only target/release/liboptflowrs.so | awk '{print $3}' | grep '^optflowrs_' | sort)
+
+      - name: Differential parity & throughput benchmark
+        run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg
+          cargo run --release -p optflowrs-diff-test
+
+      - name: Build WASM studio module
+        run: |
+          cargo build --release --target wasm32-unknown-unknown -p optflowrs-web
+          cp target/wasm32-unknown-unknown/release/optflowrs_web.wasm web/optflowrs_web.wasm
+          ls -lh web/optflowrs_web.wasm

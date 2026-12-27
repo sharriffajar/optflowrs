@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>optflowrs Studio | Optical Flow &amp; Frame Interpolation</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <main class="shell">
+    <header class="topbar">
+      <div>
+        <div class="eyebrow">NVM LAB / FLT-OPTFLOW</div>
+        <h1>optflowrs <span>WASM Studio</span></h1>
+      </div>
+      <div class="badge" id="statusBadge">Loading WASM...</div>
+    </header>
+
+    <section class="viewport-card">
+      <div class="stage">
+        <canvas id="studioCanvas" width="320" height="180"></canvas>
+        <div class="label left" id="phaseLabel">t = 0.50</div>
+        <div class="label right" id="modeLabel">MCI (BIDIRECTIONAL)</div>
+      </div>
+
+      <div class="phase-row">
+        <button type="button" id="playBtn" class="play-btn">Play Slow-Mo</button>
+        <input type="range" id="phaseSlider" min="0" max="100" value="50" />
+        <span id="phaseVal">0.50</span>
+      </div>
+    </section>
+
+    <section class="controls-grid">
+      <div class="panel">
+        <h2>Interpolation Mode</h2>
+        <div class="seg" role="group" aria-label="Interpolation mode">
+          <button type="button" class="active" data-mode="0">MCI (Flow)</button>
+          <button type="button" data-mode="1">Linear Blend</button>
+        </div>
+
+        <label class="toggle-row">
+          <input type="checkbox" id="mvToggle" checked />
+          <span>Show Motion Vector Overlay</span>
+        </label>
+
+        <p class="note">
+          Pure-Rust <code>optflowrs-core</code> hierarchical pyramid diamond search
+          and bidirectional MCI compiled to zero-dependency
+          <code>wasm32-unknown-unknown</code>.
+        </p>
+      </div>
+
+      <div class="panel">
+        <h2>Live Telemetry</h2>
+        <div class="metrics">
+          <div class="metric">
+            <div class="k">MCI PSNR</div>
+            <div class="v accent" id="mciPsnr">--</div>
+          </div>
+          <div class="metric">
+            <div class="k">Blend PSNR</div>
+            <div class="v" id="blendPsnr">--</div>
+          </div>
+          <div class="metric">
+            <div class="k">Gain vs Blend</div>
+            <div class="v good" id="gainPsnr">--</div>
+          </div>
+          <div class="metric">
+            <div class="k">Compute Time</div>
+            <div class="v" id="computeMs">--</div>
+          </div>
+          <div class="metric">
+            <div class="k">Scene Score</div>
+            <div class="v" id="sceneScore">--</div>
+          </div>
+          <div class="metric">
+            <div class="k">Occluded</div>
+            <div class="v" id="occRatio">--</div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+  <script src="app.js"></script>
+</body>
+</html>

@@ -5,6 +5,7 @@ members = [
     "crates/optflowrs-core",
     "crates/optflowrs-capi",
     "crates/optflowrs-diff-test",
+    "crates/optflowrs-web",
 ]
 
 [workspace.package]

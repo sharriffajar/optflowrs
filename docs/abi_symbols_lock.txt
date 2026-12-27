@@ -1,2 +1,6 @@
-# No local system library installed for prefix internal.
-# Add locked ABI symbols here once upstream reference is audited.
+optflowrs_context_create
+optflowrs_context_free
+optflowrs_estimate_mv_u8
+optflowrs_interpolate_u8
+optflowrs_scene_score_u8
+optflowrs_version
