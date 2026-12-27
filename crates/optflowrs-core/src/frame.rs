@@ -59,6 +59,27 @@ impl<'a> PlaneU8<'a> {
         let bot = p01 + (p11 - p01) * fx;
         top + (bot - top) * fy
     }
+
+    /// Fast bilinear sample when `(x, y)` is known to lie in `[0, width - 1) x [0, height - 1)`.
+    #[inline]
+    pub fn sample_bilinear_interior(&self, x: f32, y: f32) -> f32 {
+        let x0 = x as usize;
+        let y0 = y as usize;
+        let fx = x - x0 as f32;
+        let fy = y - y0 as f32;
+
+        let row0 = &self.data[y0 * self.stride + x0..y0 * self.stride + x0 + 2];
+        let row1 = &self.data[(y0 + 1) * self.stride + x0..(y0 + 1) * self.stride + x0 + 2];
+
+        let p00 = row0[0] as f32;
+        let p10 = row0[1] as f32;
+        let p01 = row1[0] as f32;
+        let p11 = row1[1] as f32;
+
+        let top = p00 + (p10 - p00) * fx;
+        let bot = p01 + (p11 - p01) * fx;
+        top + (bot - top) * fy
+    }
 }
 
 /// Validates plane dimensions and required byte length.

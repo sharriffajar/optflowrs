@@ -151,21 +151,31 @@ pub fn estimate_motion_field(
     let ref_pyr = Pyramid::build(ref_frame, config.pyramid_levels);
     let mut field = MotionField::default();
     let mut coarse = MotionField::default();
-    estimate_motion_with_pyramids(&src_pyr, &ref_pyr, config, &mut field, &mut coarse);
+    let mut prev_coarse = MotionField::default();
+    estimate_motion_with_pyramids(
+        &src_pyr,
+        &ref_pyr,
+        config,
+        &mut field,
+        &mut coarse,
+        &mut prev_coarse,
+    );
     Ok(field)
 }
 
-/// Estimates motion using prebuilt pyramids and reusable buffers.
+/// Estimates motion using prebuilt pyramids and reusable buffers (zero steady-state allocations).
 pub fn estimate_motion_with_pyramids(
     src_pyr: &Pyramid,
     ref_pyr: &Pyramid,
     config: MeConfig,
     out_field: &mut MotionField,
-    scratch_field: &mut MotionField,
+    scratch_a: &mut MotionField,
+    scratch_b: &mut MotionField,
 ) {
     let levels = src_pyr.len().min(ref_pyr.len());
     let bs = config.block_size;
     let max_mv = (config.search_radius.max(4) * (1i16 << levels.saturating_sub(1).min(4))).min(128);
+    let mut cur_is_a = true;
 
     for lvl in (0..levels).rev() {
         let src_lvl = src_pyr.levels[lvl].as_plane();
@@ -173,21 +183,17 @@ pub fn estimate_motion_with_pyramids(
         let is_coarsest = lvl == levels - 1;
         let is_finest = lvl == 0;
 
-        // Snapshot previous coarser level vectors before mutably borrowing target.
-        let (prev_vecs, prev_cols, prev_rows) = if is_coarsest {
-            (Vec::new(), 0usize, 0usize)
+        let (prev_field, target): (&MotionField, &mut MotionField) = if is_finest {
+            let pf = if cur_is_a {
+                &*scratch_b
+            } else {
+                &*scratch_a
+            };
+            (pf, out_field)
+        } else if cur_is_a {
+            (&*scratch_b, scratch_a)
         } else {
-            (
-                scratch_field.vectors.clone(),
-                scratch_field.cols,
-                scratch_field.rows,
-            )
-        };
-
-        let target = if is_finest {
-            &mut *out_field
-        } else {
-            &mut *scratch_field
+            (&*scratch_a, scratch_b)
         };
 
         let cols = src_lvl.width.div_ceil(bs);
@@ -199,6 +205,8 @@ pub fn estimate_motion_with_pyramids(
         };
 
         target.resize(src_lvl.width, src_lvl.height, bs);
+        let prev_cols = prev_field.cols;
+        let prev_rows = prev_field.rows;
 
         for by in 0..rows {
             let py = by * bs;
@@ -207,10 +215,9 @@ pub fn estimate_motion_with_pyramids(
                 let px = bx * bs;
                 let bw = bs.min(src_lvl.width - px);
 
-                // Seed with zero MV.
                 let mut best_dx: i16 = 0;
                 let mut best_dy: i16 = 0;
-                let mut best_cost = block_cost(
+                let mut best_cost = block_cost_limit(
                     src_lvl,
                     ref_lvl,
                     px,
@@ -220,17 +227,18 @@ pub fn estimate_motion_with_pyramids(
                     0,
                     0,
                     config.cost_metric,
+                    u32::MAX,
                 );
 
                 // Coarse-to-fine predictor.
-                if !is_coarsest {
-                    let cbx = (bx / 2).min(prev_cols.saturating_sub(1));
-                    let cby = (by / 2).min(prev_rows.saturating_sub(1));
-                    let coarse_mv = prev_vecs[cby * prev_cols + cbx];
-                    let pdx = (coarse_mv.dx.saturating_mul(2)).clamp(-lvl_max_mv, lvl_max_mv);
-                    let pdy = (coarse_mv.dy.saturating_mul(2)).clamp(-lvl_max_mv, lvl_max_mv);
+                if !is_coarsest && prev_cols > 0 && prev_rows > 0 {
+                    let cbx = (bx / 2).min(prev_cols - 1);
+                    let cby = (by / 2).min(prev_rows - 1);
+                    let coarse_mv = prev_field.vectors[cby * prev_cols + cbx];
+                    let pdx = coarse_mv.dx.saturating_mul(2).clamp(-lvl_max_mv, lvl_max_mv);
+                    let pdy = coarse_mv.dy.saturating_mul(2).clamp(-lvl_max_mv, lvl_max_mv);
                     if pdx != best_dx || pdy != best_dy {
-                        let c = block_cost(
+                        let c = block_cost_limit(
                             src_lvl,
                             ref_lvl,
                             px,
@@ -240,6 +248,7 @@ pub fn estimate_motion_with_pyramids(
                             pdx,
                             pdy,
                             config.cost_metric,
+                            best_cost,
                         );
                         if c < best_cost {
                             best_cost = c;
@@ -253,7 +262,7 @@ pub fn estimate_motion_with_pyramids(
                 if bx > 0 {
                     let left = target.vectors[by * cols + (bx - 1)];
                     if left.dx != best_dx || left.dy != best_dy {
-                        let c = block_cost(
+                        let c = block_cost_limit(
                             src_lvl,
                             ref_lvl,
                             px,
@@ -263,6 +272,7 @@ pub fn estimate_motion_with_pyramids(
                             left.dx,
                             left.dy,
                             config.cost_metric,
+                            best_cost,
                         );
                         if c < best_cost {
                             best_cost = c;
@@ -274,7 +284,7 @@ pub fn estimate_motion_with_pyramids(
                 if by > 0 {
                     let top = target.vectors[(by - 1) * cols + bx];
                     if top.dx != best_dx || top.dy != best_dy {
-                        let c = block_cost(
+                        let c = block_cost_limit(
                             src_lvl,
                             ref_lvl,
                             px,
@@ -284,6 +294,7 @@ pub fn estimate_motion_with_pyramids(
                             top.dx,
                             top.dy,
                             config.cost_metric,
+                            best_cost,
                         );
                         if c < best_cost {
                             best_cost = c;
@@ -293,7 +304,7 @@ pub fn estimate_motion_with_pyramids(
                     }
                 }
 
-                // On coarsest level, run a small coarse grid check if cost is non-trivial.
+                // Coarse grid search at coarsest level.
                 if is_coarsest && best_cost > 0 && config.search_radius > 0 {
                     let r = config.search_radius;
                     let step = if r > 4 { 2 } else { 1 };
@@ -302,7 +313,7 @@ pub fn estimate_motion_with_pyramids(
                         let mut ox = -r;
                         while ox <= r {
                             if ox != best_dx || oy != best_dy {
-                                let c = block_cost(
+                                let c = block_cost_limit(
                                     src_lvl,
                                     ref_lvl,
                                     px,
@@ -312,6 +323,7 @@ pub fn estimate_motion_with_pyramids(
                                     ox,
                                     oy,
                                     config.cost_metric,
+                                    best_cost,
                                 );
                                 if c < best_cost {
                                     best_cost = c;
@@ -327,6 +339,9 @@ pub fn estimate_motion_with_pyramids(
 
                 // Large Diamond Search Pattern (LDSP).
                 for _ in 0..config.diamond_iters {
+                    if best_cost == 0 {
+                        break;
+                    }
                     let cx = best_dx;
                     let cy = best_dy;
                     let mut improved = false;
@@ -336,7 +351,7 @@ pub fn estimate_motion_with_pyramids(
                         if ndx == best_dx && ndy == best_dy {
                             continue;
                         }
-                        let c = block_cost(
+                        let c = block_cost_limit(
                             src_lvl,
                             ref_lvl,
                             px,
@@ -346,6 +361,7 @@ pub fn estimate_motion_with_pyramids(
                             ndx,
                             ndy,
                             config.cost_metric,
+                            best_cost,
                         );
                         if c < best_cost {
                             best_cost = c;
@@ -354,7 +370,7 @@ pub fn estimate_motion_with_pyramids(
                             improved = true;
                         }
                     }
-                    if !improved || best_cost == 0 {
+                    if !improved {
                         break;
                     }
                 }
@@ -366,7 +382,7 @@ pub fn estimate_motion_with_pyramids(
                     for &(ox, oy) in &SDSP {
                         let ndx = (cx + ox).clamp(-lvl_max_mv, lvl_max_mv);
                         let ndy = (cy + oy).clamp(-lvl_max_mv, lvl_max_mv);
-                        let c = block_cost(
+                        let c = block_cost_limit(
                             src_lvl,
                             ref_lvl,
                             px,
@@ -376,6 +392,7 @@ pub fn estimate_motion_with_pyramids(
                             ndx,
                             ndy,
                             config.cost_metric,
+                            best_cost,
                         );
                         if c < best_cost {
                             best_cost = c;
@@ -392,6 +409,31 @@ pub fn estimate_motion_with_pyramids(
                 };
             }
         }
+
+        if !is_finest {
+            cur_is_a = !cur_is_a;
+        }
+    }
+}
+
+/// Computes block matching cost (SAD or SATD) with optional early exit against `limit`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn block_cost_limit(
+    src: PlaneU8<'_>,
+    ref_frame: PlaneU8<'_>,
+    px: usize,
+    py: usize,
+    bw: usize,
+    bh: usize,
+    dx: i16,
+    dy: i16,
+    metric: CostMetric,
+    limit: u32,
+) -> u32 {
+    match metric {
+        CostMetric::Sad => block_sad_limit(src, ref_frame, px, py, bw, bh, dx, dy, limit),
+        CostMetric::Satd => block_satd(src, ref_frame, px, py, bw, bh, dx, dy),
     }
 }
 
@@ -409,16 +451,13 @@ pub fn block_cost(
     dy: i16,
     metric: CostMetric,
 ) -> u32 {
-    match metric {
-        CostMetric::Sad => block_sad(src, ref_frame, px, py, bw, bh, dx, dy),
-        CostMetric::Satd => block_satd(src, ref_frame, px, py, bw, bh, dx, dy),
-    }
+    block_cost_limit(src, ref_frame, px, py, bw, bh, dx, dy, metric, u32::MAX)
 }
 
-/// Sum of absolute differences (SAD) for an arbitrary block size.
+/// Sum of absolute differences (SAD) with row-level early exit and auto-vectorizable slices.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-pub fn block_sad(
+pub fn block_sad_limit(
     src: PlaneU8<'_>,
     ref_frame: PlaneU8<'_>,
     px: usize,
@@ -427,6 +466,7 @@ pub fn block_sad(
     bh: usize,
     dx: i16,
     dy: i16,
+    limit: u32,
 ) -> u32 {
     let rx_start = px as isize + dx as isize;
     let ry_start = py as isize + dy as isize;
@@ -442,24 +482,48 @@ pub fn block_sad(
         let rxs = rx_start as usize;
         let rys = ry_start as usize;
         for y in 0..bh {
-            let srow = &src.data[(py + y) * src.stride + px..(py + y) * src.stride + px + bw];
-            let rrow = &ref_frame.data
-                [(rys + y) * ref_frame.stride + rxs..(rys + y) * ref_frame.stride + rxs + bw];
-            for x in 0..bw {
-                sad += srow[x].abs_diff(rrow[x]) as u32;
+            let s_off = (py + y) * src.stride + px;
+            let r_off = (rys + y) * ref_frame.stride + rxs;
+            let srow = &src.data[s_off..s_off + bw];
+            let rrow = &ref_frame.data[r_off..r_off + bw];
+            for (&sv, &rv) in srow.iter().zip(rrow.iter()) {
+                sad += sv.abs_diff(rv) as u32;
+            }
+            if sad >= limit {
+                return u32::MAX;
             }
         }
     } else {
         for y in 0..bh {
-            let srow = &src.data[(py + y) * src.stride + px..(py + y) * src.stride + px + bw];
+            let s_off = (py + y) * src.stride + px;
+            let srow = &src.data[s_off..s_off + bw];
             let ry = ry_start + y as isize;
             for (x, &sv) in srow.iter().enumerate() {
                 let rv = ref_frame.get_clamped(rx_start + x as isize, ry);
                 sad += sv.abs_diff(rv) as u32;
             }
+            if sad >= limit {
+                return u32::MAX;
+            }
         }
     }
     sad
+}
+
+/// Sum of absolute differences (SAD) for an arbitrary block size.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn block_sad(
+    src: PlaneU8<'_>,
+    ref_frame: PlaneU8<'_>,
+    px: usize,
+    py: usize,
+    bw: usize,
+    bh: usize,
+    dx: i16,
+    dy: i16,
+) -> u32 {
+    block_sad_limit(src, ref_frame, px, py, bw, bh, dx, dy, u32::MAX)
 }
 
 /// 4x4 Hadamard-based Sum of Absolute Transformed Differences (SATD).
@@ -484,14 +548,14 @@ pub fn block_satd(
         let mut bx = 0;
         while bx + 4 <= bw {
             let mut diff = [[0i32; 4]; 4];
-            for y in 0..4 {
-                for x in 0..4 {
+            for (y, row) in diff.iter_mut().enumerate() {
+                for (x, cell) in row.iter_mut().enumerate() {
                     let s = src.data[(py + by + y) * src.stride + (px + bx + x)] as i32;
                     let r = ref_frame.get_clamped(
                         px as isize + bx as isize + x as isize + dx as isize,
                         py as isize + by as isize + y as isize + dy as isize,
                     ) as i32;
-                    diff[y][x] = s - r;
+                    *cell = s - r;
                 }
             }
             total += satd_4x4(diff);
@@ -505,7 +569,6 @@ pub fn block_satd(
 /// Fast integer 4x4 Hadamard transform returning sum of absolute coefficients.
 #[inline]
 fn satd_4x4(mut m: [[i32; 4]; 4]) -> u32 {
-    // Row transform.
     for row in &mut m {
         let s0 = row[0] + row[3];
         let s1 = row[1] + row[2];
@@ -516,7 +579,6 @@ fn satd_4x4(mut m: [[i32; 4]; 4]) -> u32 {
         row[2] = s0 - s1;
         row[3] = d0 - d1;
     }
-    // Column transform + accumulate L1.
     let mut sum: u32 = 0;
     for x in 0..4 {
         let s0 = m[0][x] + m[3][x];

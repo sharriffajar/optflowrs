@@ -72,7 +72,8 @@ pub struct OptflowContext {
     pub(crate) curr_pyr: Pyramid,
     pub(crate) mv_fwd: MotionField,
     pub(crate) mv_bwd: MotionField,
-    pub(crate) scratch_mv: MotionField,
+    pub(crate) scratch_a: MotionField,
+    pub(crate) scratch_b: MotionField,
 }
 
 impl OptflowContext {
@@ -103,7 +104,8 @@ impl OptflowContext {
             &self.curr_pyr,
             config,
             &mut self.mv_fwd,
-            &mut self.scratch_mv,
+            &mut self.scratch_a,
+            &mut self.scratch_b,
         );
         Ok(&self.mv_fwd)
     }
@@ -187,14 +189,16 @@ impl OptflowContext {
             &self.curr_pyr,
             config.me,
             &mut self.mv_fwd,
-            &mut self.scratch_mv,
+            &mut self.scratch_a,
+            &mut self.scratch_b,
         );
         estimate_motion_with_pyramids(
             &self.curr_pyr,
             &self.prev_pyr,
             config.me,
             &mut self.mv_bwd,
-            &mut self.scratch_mv,
+            &mut self.scratch_a,
+            &mut self.scratch_b,
         );
 
         let occ_ratio = synthesize_bidirectional(
@@ -228,6 +232,10 @@ impl OptflowContext {
 
 /// Synthesizes an intermediate frame using bidirectional warped candidate selection
 /// and smooth occlusion blending toward linear blend when photometric consistency is low.
+///
+/// Iterates block-by-block so motion vectors are loaded once per block with zero per-pixel
+/// integer divisions, and uses fast interior bilinear sampling when warped coordinates
+/// are strictly inside the frame.
 #[allow(clippy::too_many_arguments)]
 fn synthesize_bidirectional(
     prev: PlaneU8<'_>,
@@ -243,58 +251,148 @@ fn synthesize_bidirectional(
     let w_prev = 1.0 - t;
     let occ_thresh = occlusion_threshold.max(1.0);
     let occ_range = (occ_thresh * 2.0).max(1.0);
+    let inv_occ_range = 1.0 / occ_range;
     let mut occluded_pixels: u64 = 0;
 
-    for y in 0..prev.height {
-        let fy = y as f32;
-        let prow = &prev.data[y * prev.stride..y * prev.stride + prev.width];
-        let crow = &curr.data[y * curr.stride..y * curr.stride + curr.width];
-        let orow = &mut out[y * out_stride..y * out_stride + prev.width];
+    let bs = mv_fwd.block_size;
+    let cols = mv_fwd.cols;
+    let rows = mv_fwd.rows;
+    let width = prev.width;
+    let height = prev.height;
+    let max_in_x = width.saturating_sub(1) as f32;
+    let max_in_y = height.saturating_sub(1) as f32;
 
-        for x in 0..prev.width {
-            let fx = x as f32;
-            let fmv = mv_fwd.vector_at_pixel(x, y);
-            let bmv = mv_bwd.vector_at_pixel(x, y);
+    for by in 0..rows {
+        let y0 = by * bs;
+        let y1 = (y0 + bs).min(height);
+        let mv_row_off = by * cols;
 
-            // Candidate 1: forward MV (prev -> curr).
+        for bx in 0..cols {
+            let x0 = bx * bs;
+            let x1 = (x0 + bs).min(width);
+            let fmv = mv_fwd.vectors[mv_row_off + bx];
+            let bmv = mv_bwd.vectors[mv_row_off + bx];
+
             let fdx = fmv.dx as f32;
             let fdy = fmv.dy as f32;
-            let pf_prev = prev.sample_bilinear(fx - w_curr * fdx, fy - w_curr * fdy);
-            let pf_curr = curr.sample_bilinear(fx + w_prev * fdx, fy + w_prev * fdy);
-            let err_f = (pf_prev - pf_curr).abs();
-            let val_f = w_prev * pf_prev + w_curr * pf_curr;
-
-            // Candidate 2: backward MV (curr -> prev).
             let bdx = bmv.dx as f32;
             let bdy = bmv.dy as f32;
-            let pb_prev = prev.sample_bilinear(fx + w_curr * bdx, fy + w_curr * bdy);
-            let pb_curr = curr.sample_bilinear(fx - w_prev * bdx, fy - w_prev * bdy);
-            let err_b = (pb_prev - pb_curr).abs();
-            let val_b = w_prev * pb_prev + w_curr * pb_curr;
 
-            // Choose the more photometrically consistent candidate; average smoothly when close.
-            let (mc_val, best_err) = if (err_f - err_b).abs() < 4.0 {
-                (0.5 * (val_f + val_b), 0.5 * (err_f + err_b))
-            } else if err_f < err_b {
-                (val_f, err_f)
+            let fp_ox = -w_curr * fdx;
+            let fp_oy = -w_curr * fdy;
+            let fc_ox = w_prev * fdx;
+            let fc_oy = w_prev * fdy;
+
+            let bp_ox = w_curr * bdx;
+            let bp_oy = w_curr * bdy;
+            let bc_ox = -w_prev * bdx;
+            let bc_oy = -w_prev * bdy;
+
+            let fx0 = x0 as f32;
+            let fx1 = (x1 - 1) as f32;
+            let fy0 = y0 as f32;
+            let fy1 = (y1 - 1) as f32;
+
+            let block_interior = fx0 + fp_ox >= 0.0
+                && fx1 + fp_ox < max_in_x
+                && fy0 + fp_oy >= 0.0
+                && fy1 + fp_oy < max_in_y
+                && fx0 + fc_ox >= 0.0
+                && fx1 + fc_ox < max_in_x
+                && fy0 + fc_oy >= 0.0
+                && fy1 + fc_oy < max_in_y
+                && fx0 + bp_ox >= 0.0
+                && fx1 + bp_ox < max_in_x
+                && fy0 + bp_oy >= 0.0
+                && fy1 + bp_oy < max_in_y
+                && fx0 + bc_ox >= 0.0
+                && fx1 + bc_ox < max_in_x
+                && fy0 + bc_oy >= 0.0
+                && fy1 + bc_oy < max_in_y;
+
+            if block_interior {
+                for y in y0..y1 {
+                    let fy = y as f32;
+                    let prow = &prev.data[y * prev.stride + x0..y * prev.stride + x1];
+                    let crow = &curr.data[y * curr.stride + x0..y * curr.stride + x1];
+                    let orow = &mut out[y * out_stride + x0..y * out_stride + x1];
+
+                    for i in 0..(x1 - x0) {
+                        let fx = (x0 + i) as f32;
+                        let pf_prev = prev.sample_bilinear_interior(fx + fp_ox, fy + fp_oy);
+                        let pf_curr = curr.sample_bilinear_interior(fx + fc_ox, fy + fc_oy);
+                        let err_f = (pf_prev - pf_curr).abs();
+                        let val_f = w_prev * pf_prev + w_curr * pf_curr;
+
+                        let pb_prev = prev.sample_bilinear_interior(fx + bp_ox, fy + bp_oy);
+                        let pb_curr = curr.sample_bilinear_interior(fx + bc_ox, fy + bc_oy);
+                        let err_b = (pb_prev - pb_curr).abs();
+                        let val_b = w_prev * pb_prev + w_curr * pb_curr;
+
+                        let (mc_val, best_err) = if (err_f - err_b).abs() < 4.0 {
+                            (0.5 * (val_f + val_b), 0.5 * (err_f + err_b))
+                        } else if err_f < err_b {
+                            (val_f, err_f)
+                        } else {
+                            (val_b, err_b)
+                        };
+
+                        let final_val = if best_err > occ_thresh {
+                            occluded_pixels += 1;
+                            let blend_alpha = ((best_err - occ_thresh) * inv_occ_range).clamp(0.0, 1.0);
+                            let lin = w_prev * prow[i] as f32 + w_curr * crow[i] as f32;
+                            mc_val + (lin - mc_val) * blend_alpha
+                        } else {
+                            mc_val
+                        };
+
+                        orow[i] = (final_val + 0.5).clamp(0.0, 255.0) as u8;
+                    }
+                }
             } else {
-                (val_b, err_b)
-            };
+                for y in y0..y1 {
+                    let fy = y as f32;
+                    let prow = &prev.data[y * prev.stride + x0..y * prev.stride + x1];
+                    let crow = &curr.data[y * curr.stride + x0..y * curr.stride + x1];
+                    let orow = &mut out[y * out_stride + x0..y * out_stride + x1];
 
-            let final_val = if best_err > occ_thresh {
-                occluded_pixels += 1;
-                let blend_alpha = ((best_err - occ_thresh) / occ_range).clamp(0.0, 1.0);
-                let lin = w_prev * prow[x] as f32 + w_curr * crow[x] as f32;
-                mc_val + (lin - mc_val) * blend_alpha
-            } else {
-                mc_val
-            };
+                    for i in 0..(x1 - x0) {
+                        let fx = (x0 + i) as f32;
+                        let pf_prev = prev.sample_bilinear(fx + fp_ox, fy + fp_oy);
+                        let pf_curr = curr.sample_bilinear(fx + fc_ox, fy + fc_oy);
+                        let err_f = (pf_prev - pf_curr).abs();
+                        let val_f = w_prev * pf_prev + w_curr * pf_curr;
 
-            orow[x] = (final_val + 0.5).clamp(0.0, 255.0) as u8;
+                        let pb_prev = prev.sample_bilinear(fx + bp_ox, fy + bp_oy);
+                        let pb_curr = curr.sample_bilinear(fx + bc_ox, fy + bc_oy);
+                        let err_b = (pb_prev - pb_curr).abs();
+                        let val_b = w_prev * pb_prev + w_curr * pb_curr;
+
+                        let (mc_val, best_err) = if (err_f - err_b).abs() < 4.0 {
+                            (0.5 * (val_f + val_b), 0.5 * (err_f + err_b))
+                        } else if err_f < err_b {
+                            (val_f, err_f)
+                        } else {
+                            (val_b, err_b)
+                        };
+
+                        let final_val = if best_err > occ_thresh {
+                            occluded_pixels += 1;
+                            let blend_alpha = ((best_err - occ_thresh) * inv_occ_range).clamp(0.0, 1.0);
+                            let lin = w_prev * prow[i] as f32 + w_curr * crow[i] as f32;
+                            mc_val + (lin - mc_val) * blend_alpha
+                        } else {
+                            mc_val
+                        };
+
+                        orow[i] = (final_val + 0.5).clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
         }
     }
 
-    let total = (prev.width * prev.height) as f32;
+    let total = (width * height) as f32;
     if total > 0.0 {
         occluded_pixels as f32 / total
     } else {

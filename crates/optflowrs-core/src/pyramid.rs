@@ -111,17 +111,26 @@ pub fn downsample_2x(
     dst_w: usize,
     dst_h: usize,
 ) {
+    let full_pairs = src_w / 2;
+    let has_odd_w = src_w & 1 != 0;
+
     for y in 0..dst_h {
         let sy0 = y * 2;
         let sy1 = (sy0 + 1).min(src_h - 1);
         let row0 = &src[sy0 * src_w..sy0 * src_w + src_w];
         let row1 = &src[sy1 * src_w..sy1 * src_w + src_w];
         let out_row = &mut dst[y * dst_w..y * dst_w + dst_w];
-        for (x, out) in out_row.iter_mut().enumerate() {
-            let sx0 = x * 2;
-            let sx1 = (sx0 + 1).min(src_w - 1);
-            let sum = row0[sx0] as u32 + row0[sx1] as u32 + row1[sx0] as u32 + row1[sx1] as u32;
+
+        let r0_pairs = row0.chunks_exact(2);
+        let r1_pairs = row1.chunks_exact(2);
+        for ((p0, p1), out) in r0_pairs.zip(r1_pairs).zip(out_row.iter_mut()) {
+            let sum = p0[0] as u32 + p0[1] as u32 + p1[0] as u32 + p1[1] as u32;
             *out = ((sum + 2) >> 2) as u8;
+        }
+        if has_odd_w && full_pairs < dst_w {
+            let sx = src_w - 1;
+            let sum = (row0[sx] as u32 + row1[sx] as u32) * 2;
+            out_row[full_pairs] = ((sum + 2) >> 2) as u8;
         }
     }
 }
